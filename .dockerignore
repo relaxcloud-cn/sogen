@@ -3,7 +3,6 @@
 app
 build
 docs
-examples
 page
 *.egg-info
 __pycache__
