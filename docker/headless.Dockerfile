@@ -44,10 +44,14 @@ RUN cmake -S /src -B /build -G Ninja \
       -DSOGEN_ENABLE_AVX2=OFF \
       -DSOGEN_ENABLE_SCCACHE=OFF \
       -DSOGEN_BUILD_TOOLS=ON \
- && cmake --build /build --target analyzer unicorn-emulator -j "$(nproc)" \
- && install -d -m 0755 /out/sogen \
+ && cmake --build /build --target analyzer unicorn-emulator -j "$(nproc)"
+
+RUN install -d -m 0755 /out/sogen \
  && install -m 0755 /build/artifacts/analyzer /out/sogen/analyzer \
- && install -m 0755 /build/artifacts/libunicorn-emulator.so /out/sogen/libunicorn-emulator.so
+ && for lib in /build/artifacts/*.so*; do \
+      [ -e "$lib" ] || continue; \
+      install -m 0755 "$lib" "/out/sogen/$(basename "$lib")"; \
+    done
 
 FROM ${BASE_IMAGE}
 
@@ -62,11 +66,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && (id -u 10001 >/dev/null 2>&1 || useradd --uid 10001 --gid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin sogen) \
  && install -d -m 0755 /opt/sogen
 
-COPY --from=build /out/sogen/analyzer /opt/sogen/analyzer
-COPY --from=build /out/sogen/libunicorn-emulator.so /opt/sogen/libunicorn-emulator.so
+COPY --from=build /out/sogen/ /opt/sogen/
 
 # Verify zero missing dynamic library links at build time.
-RUN if LD_LIBRARY_PATH=/opt/sogen ldd /opt/sogen/analyzer /opt/sogen/libunicorn-emulator.so | grep -F "not found"; then exit 1; fi
+RUN if LD_LIBRARY_PATH=/opt/sogen ldd /opt/sogen/analyzer /opt/sogen/*.so* | grep -F "not found"; then exit 1; fi
 
 ENV LD_LIBRARY_PATH=/opt/sogen \
     PATH="/opt/sogen:${PATH}"
