@@ -322,6 +322,7 @@ namespace sogen
             EVENT_NAME(executable_read_event, "executable_read");
             EVENT_NAME(executable_write_event, "executable_write");
             EVENT_NAME(fast_fail_event, "fast_fail");
+            EVENT_NAME(memory_dump_event, "memory_dump");
 
 #undef EVENT_NAME
 
@@ -611,6 +612,15 @@ namespace sogen
             static void write_fields(json_object_builder& object, const fast_fail_event& event)
             {
                 object.field("fail_code", static_cast<uint64_t>(event.fail_code));
+            }
+
+            static void write_fields(json_object_builder& object, const memory_dump_event& event)
+            {
+                object.hex_field("addr", event.address);
+                object.field("size", event.size);
+                object.field("kind", event.kind);
+                object.field("reason", event.reason);
+                object.field("file", event.file);
             }
         };
     }

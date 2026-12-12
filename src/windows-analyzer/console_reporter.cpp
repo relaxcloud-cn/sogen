@@ -572,6 +572,10 @@ namespace sogen
                         [&](const symbols::symbol_event& e) { this->report_symbol(e); },
                         [&](const fast_fail_event& e) {
                             this->log_.print(color::red, "Process requested fast fail with code %d\n", e.fail_code);
+                        },
+                        [&](const memory_dump_event& e) {
+                            this->log_.print(color::cyan, "Dumped %s memory region at 0x%" PRIx64 " (%" PRIu64 " bytes, %s) -> %s\n",
+                                             e.kind.c_str(), e.address, e.size, e.reason.c_str(), e.file.c_str());
                         }),
                     event);
             }

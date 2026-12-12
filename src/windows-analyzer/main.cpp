@@ -112,6 +112,7 @@ namespace sogen
             std::filesystem::path registry_state{};
             std::filesystem::path emulation_root{};
             std::filesystem::path working_directory{};
+            std::string dll_export{};
             uint16_t managed_process_port{};
             std::string managed_process_token{};
             managed_process_connection* managed_process{};
@@ -461,15 +462,15 @@ namespace sogen
         {
             while (true)
             {
-                const auto chr = static_cast<char>(getchar());
-                if (chr == 'y')
-                {
-                    return true;
-                }
-
-                if (chr == 'n')
+                const int chr = getchar();
+                if (chr == EOF || chr == 'n' || chr == 'N')
                 {
                     return false;
+                }
+
+                if (chr == 'y' || chr == 'Y')
+                {
+                    return true;
                 }
             }
         }
@@ -497,8 +498,10 @@ namespace sogen
             return entries;
         }
 
-        void do_post_emulation_work(const analysis_context& c)
+        void do_post_emulation_work(analysis_context& c)
         {
+            dump_executable_memory_sweep(c, "exit_sweep");
+
             if (c.settings->instruction_summary)
             {
                 c.emit_summary<instruction_summary_event>([&](auto& event) { event.entries = build_instruction_summary(c); });
@@ -572,7 +575,7 @@ namespace sogen
         }
 #endif
 
-        bool run_emulation(const analysis_context& c, const analysis_options& options)
+        bool run_emulation(analysis_context& c, const analysis_options& options)
         {
             auto& win_emu = *c.win_emu;
 
@@ -650,12 +653,15 @@ namespace sogen
                 {
                     options.use_gdb = false;
 
-                    win_emu.log.log("Do you want to create a snapshot? (y/n)\n");
-                    const auto write_snapshot = read_yes_no_answer();
-
-                    if (write_snapshot)
+                    if (!options.silent && options.report_path.empty() && options.dump_mem_dir.empty())
                     {
-                        snapshot::write_emulator_snapshot(win_emu);
+                        win_emu.log.log("Do you want to create a snapshot? (y/n)\n");
+                        const auto write_snapshot = read_yes_no_answer();
+
+                        if (write_snapshot)
+                        {
+                            snapshot::write_emulator_snapshot(win_emu);
+                        }
                     }
                 }
             }
@@ -834,6 +840,10 @@ namespace sogen
             if (!options.working_directory.empty())
             {
                 app_settings.working_directory = windows_path(options.working_directory);
+            }
+            if (!options.dll_export.empty())
+            {
+                app_settings.dll_export = options.dll_export;
             }
 
             return app_settings;
@@ -1263,6 +1273,7 @@ namespace sogen
                 }
             }
 
+            capture_initial_executable_hash(context);
             const auto success = run_emulation(context, options);
             if (registry_state && win_emu->process.exit_status.has_value())
             {
@@ -1373,6 +1384,9 @@ namespace sogen
             app.add_option("--minidump", options.minidump_path, "Load minidump from path");
             app.add_option("--report", options.report_path, "Write machine-readable analysis events to a file");
             app.add_option("--report-format", options.report_format, "Report format (supported: jsonl)")->capture_default_str();
+            app.add_option("--dump-mem-dir", options.dump_mem_dir, "Dump dynamically unpacked executable memory regions into a directory");
+            app.add_option("--dll-export", options.dll_export,
+                           "For DLL targets, invoke DllMain(DLL_PROCESS_ATTACH) and then the named export (or 'DllMain' only)");
             app.add_option("--stdout", options.stdout_path, "Write guest console output to a file");
             app.add_option("--whp-exec-hook", options.whp_execution_hook_mode, "WHP memory execution hook mode")
                 ->capture_default_str()

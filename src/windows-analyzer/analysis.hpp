@@ -41,6 +41,7 @@ namespace sogen
 
         string_set modules{};
         string_set ignored_functions{};
+        std::filesystem::path dump_mem_dir{};
     };
 
     struct accessed_import
@@ -75,6 +76,13 @@ namespace sogen
 
         mutable std::pair<uint64_t, uint64_t> mapping_violation{0, 0};
         mutable uint64_t next_event_sequence{1};
+
+        bool executable_modified{false};
+        uint64_t initial_executable_hash{0};
+        uint64_t initial_executable_size{0};
+        uint32_t memory_dump_count{0};
+        uint64_t memory_dump_bytes{0};
+        std::set<std::pair<uint64_t, uint64_t>> dumped_memory_hashes{};
 
         event_header make_event_header() const;
         execution_context make_execution_context() const;
@@ -131,6 +139,8 @@ namespace sogen
     };
 
     void register_analysis_callbacks(analysis_context& c);
+    void capture_initial_executable_hash(analysis_context& c);
+    void dump_executable_memory_sweep(analysis_context& c, std::string_view reason);
     std::optional<mapped_module*> get_module_if_interesting(module_manager& manager, const string_set& modules, uint64_t address);
 
 } // namespace sogen

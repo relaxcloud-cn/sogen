@@ -28,6 +28,224 @@ namespace sogen
 
     namespace
     {
+        char ascii_lower(const char ch)
+        {
+            return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+        }
+
+        bool ascii_iequals(const std::string_view a, const std::string_view b)
+        {
+            if (a.size() != b.size())
+            {
+                return false;
+            }
+            for (size_t i = 0; i < a.size(); ++i)
+            {
+                if (ascii_lower(a[i]) != ascii_lower(b[i]))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        uint64_t find_export_case_insensitive(const mapped_module& mod, const std::string_view name)
+        {
+            if (const auto exact = mod.find_export(name); exact != 0)
+            {
+                return exact;
+            }
+            for (const auto& sym : mod.exports)
+            {
+                if (ascii_iequals(sym.name, name))
+                {
+                    return sym.address;
+                }
+            }
+            return 0;
+        }
+
+        void append_le32(std::vector<uint8_t>& out, const uint32_t value)
+        {
+            out.push_back(static_cast<uint8_t>(value & 0xFFu));
+            out.push_back(static_cast<uint8_t>((value >> 8) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((value >> 16) & 0xFFu));
+            out.push_back(static_cast<uint8_t>((value >> 24) & 0xFFu));
+        }
+
+        void append_le64(std::vector<uint8_t>& out, const uint64_t value)
+        {
+            for (int shift = 0; shift < 64; shift += 8)
+            {
+                out.push_back(static_cast<uint8_t>((value >> shift) & 0xFFu));
+            }
+        }
+
+        void emit_arm64_mov64(std::vector<uint32_t>& code, const uint8_t reg, const uint64_t value)
+        {
+            const uint32_t r = static_cast<uint32_t>(reg) & 31u;
+            code.push_back(0xD2800000u | (static_cast<uint32_t>(value & 0xFFFFu) << 5) | r);
+            if ((value >> 16) != 0)
+            {
+                code.push_back(0xF2A00000u | (static_cast<uint32_t>((value >> 16) & 0xFFFFu) << 5) | r);
+            }
+            if ((value >> 32) != 0)
+            {
+                code.push_back(0xF2C00000u | (static_cast<uint32_t>((value >> 32) & 0xFFFFu) << 5) | r);
+            }
+            if ((value >> 48) != 0)
+            {
+                code.push_back(0xF2E00000u | (static_cast<uint32_t>((value >> 48) & 0xFFFFu) << 5) | r);
+            }
+        }
+
+        // Builds a one-page guest trampoline that invokes DllMain(hModule, DLL_PROCESS_ATTACH, NULL)
+        // and then (when export_addr != 0) calls the named export with rundll32-safe arguments
+        // (hwnd=0, hinst=image_base, lpszCmdLine="", nCmdShow=1) before returning 0.
+        uint64_t build_dll_trampoline(memory_manager& memory, const mapped_module& executable, const bool is_wow64,
+                                      const uint64_t export_addr)
+        {
+            constexpr size_t page_size = 0x1000;
+            constexpr uint64_t empty_str_offset = 0x200;
+
+            const uint64_t stub_base =
+                is_wow64 ? memory.allocate_memory(page_size, nt_memory_permission(memory_permission::read_write), false, 0,
+                                                  memory_region_kind::private_allocation, 0x7FFF0000ULL)
+                         : memory.allocate_memory(page_size, nt_memory_permission(memory_permission::read_write));
+            if (stub_base == 0)
+            {
+                throw std::runtime_error("Failed to allocate memory for DLL export trampoline");
+            }
+
+            const uint64_t dll_main_addr =
+                (executable.entry_point != 0 && executable.entry_point != executable.image_base) ? executable.entry_point : 0;
+            const uint64_t empty_str_addr = stub_base + empty_str_offset;
+            std::vector<uint8_t> stub{};
+
+            if (static_cast<PEMachineType>(executable.machine) == PEMachineType::ARM64)
+            {
+                std::vector<uint32_t> insns{};
+                insns.push_back(0xA9BF7BFDu); // stp x29, x30, [sp, #-16]!
+                insns.push_back(0x910003FDu); // mov x29, sp
+
+                if (dll_main_addr != 0)
+                {
+                    emit_arm64_mov64(insns, 0, executable.image_base); // x0 = hinstDLL
+                    emit_arm64_mov64(insns, 1, 1);                     // x1 = DLL_PROCESS_ATTACH
+                    emit_arm64_mov64(insns, 2, 0);                     // x2 = lpvReserved
+                    emit_arm64_mov64(insns, 9, dll_main_addr);
+                    insns.push_back(0xD63F0120u); // blr x9
+                }
+
+                if (export_addr != 0)
+                {
+                    emit_arm64_mov64(insns, 0, 0);                     // x0 = hwnd
+                    emit_arm64_mov64(insns, 1, executable.image_base); // x1 = hinst
+                    emit_arm64_mov64(insns, 2, empty_str_addr);        // x2 = lpszCmdLine ("")
+                    emit_arm64_mov64(insns, 3, 1);                     // x3 = nCmdShow (SW_SHOWNORMAL)
+                    emit_arm64_mov64(insns, 9, export_addr);
+                    insns.push_back(0xD63F0120u); // blr x9
+                }
+
+                insns.push_back(0xD2800000u); // mov x0, #0
+                insns.push_back(0xA8C17BFDu); // ldp x29, x30, [sp], #16
+                insns.push_back(0xD65F03C0u); // ret
+
+                stub.reserve(insns.size() * 4);
+                for (const uint32_t insn : insns)
+                {
+                    append_le32(stub, insn);
+                }
+            }
+            else if (is_wow64)
+            {
+                // x86 (32-bit WOW64): save ebp and restore esp after each call so both cdecl and stdcall exports work cleanly.
+                stub.push_back(0x55); // push ebp
+                stub.push_back(0x89);
+                stub.push_back(0xE5); // mov ebp, esp
+
+                if (dll_main_addr != 0)
+                {
+                    stub.push_back(0x6A);
+                    stub.push_back(0x00); // push 0 (lpvReserved)
+                    stub.push_back(0x6A);
+                    stub.push_back(0x01); // push 1 (DLL_PROCESS_ATTACH)
+                    stub.push_back(0x68);
+                    append_le32(stub, static_cast<uint32_t>(executable.image_base)); // push hinstDLL
+                    stub.push_back(0xB8);
+                    append_le32(stub, static_cast<uint32_t>(dll_main_addr)); // mov eax, dll_main_addr
+                    stub.push_back(0xFF);
+                    stub.push_back(0xD0); // call eax
+                    stub.push_back(0x89);
+                    stub.push_back(0xEC); // mov esp, ebp
+                }
+
+                if (export_addr != 0)
+                {
+                    stub.push_back(0x6A);
+                    stub.push_back(0x01); // push 1 (nCmdShow)
+                    stub.push_back(0x68);
+                    append_le32(stub, static_cast<uint32_t>(empty_str_addr)); // push lpszCmdLine ("")
+                    stub.push_back(0x68);
+                    append_le32(stub, static_cast<uint32_t>(executable.image_base)); // push hinst
+                    stub.push_back(0x6A);
+                    stub.push_back(0x00); // push 0 (hwnd)
+                    stub.push_back(0xB8);
+                    append_le32(stub, static_cast<uint32_t>(export_addr)); // mov eax, export_addr
+                    stub.push_back(0xFF);
+                    stub.push_back(0xD0); // call eax
+                    stub.push_back(0x89);
+                    stub.push_back(0xEC); // mov esp, ebp
+                }
+
+                stub.push_back(0x31);
+                stub.push_back(0xC0); // xor eax, eax
+                stub.push_back(0x5D); // pop ebp
+                stub.push_back(0xC2);
+                stub.push_back(0x04);
+                stub.push_back(0x00); // ret 4
+            }
+            else
+            {
+                // x86_64 Win64 ABI: RSP % 16 == 8 on entry -> sub rsp, 0x28 aligns stack and reserves 32-byte shadow space.
+                stub.insert(stub.end(), {0x48, 0x83, 0xEC, 0x28}); // sub rsp, 0x28
+
+                if (dll_main_addr != 0)
+                {
+                    stub.insert(stub.end(), {0x48, 0xB9});
+                    append_le64(stub, executable.image_base); // mov rcx, image_base
+                    stub.insert(stub.end(), {0xBA, 0x01, 0x00, 0x00, 0x00}); // mov edx, 1 (DLL_PROCESS_ATTACH)
+                    stub.insert(stub.end(), {0x45, 0x31, 0xC0});             // xor r8d, r8d
+                    stub.insert(stub.end(), {0x48, 0xB8});
+                    append_le64(stub, dll_main_addr);         // mov rax, dll_main_addr
+                    stub.insert(stub.end(), {0xFF, 0xD0});    // call rax
+                }
+
+                if (export_addr != 0)
+                {
+                    stub.insert(stub.end(), {0x31, 0xC9});                   // xor ecx, ecx (hwnd = 0)
+                    stub.insert(stub.end(), {0x48, 0xBA});
+                    append_le64(stub, executable.image_base);                // mov rdx, image_base (hinst)
+                    stub.insert(stub.end(), {0x49, 0xB8});
+                    append_le64(stub, empty_str_addr);                       // mov r8, empty_str (lpszCmdLine)
+                    stub.insert(stub.end(), {0x41, 0xB9, 0x01, 0x00, 0x00, 0x00}); // mov r9d, 1 (nCmdShow)
+                    stub.insert(stub.end(), {0x48, 0xB8});
+                    append_le64(stub, export_addr);                          // mov rax, export_addr
+                    stub.insert(stub.end(), {0xFF, 0xD0});                   // call rax
+                }
+
+                stub.insert(stub.end(), {0x31, 0xC0});             // xor eax, eax
+                stub.insert(stub.end(), {0x48, 0x83, 0xC4, 0x28}); // add rsp, 0x28
+                stub.push_back(0xC3);                              // ret
+            }
+
+            memory.write_memory(stub_base, stub.data(), stub.size());
+            const std::array<uint8_t, 4> nul_str{0, 0, 0, 0};
+            memory.write_memory(empty_str_addr, nul_str.data(), nul_str.size());
+            memory.protect_memory(stub_base, page_size, nt_memory_permission(memory_permission::read_exec));
+            return stub_base;
+        }
+
         void adjust_working_directory(application_settings& app_settings)
         {
             if (!app_settings.working_directory.empty())
@@ -1110,7 +1328,23 @@ namespace sogen
         this->dispatcher.setup(ntdll->exports, ntdll_data, win32u->exports, win32u_data, this->abi().syscall_abi());
 
         const auto initial_argument = this->process.is_wow64_process ? this->process.peb32->value() : this->process.peb64.value();
-        const auto main_thread_id = context.create_thread(this->memory, this->mod_manager.executable->entry_point, initial_argument,
+        uint64_t initial_entry_point = this->mod_manager.executable->entry_point;
+        if (!this->application_settings_.dll_export.empty())
+        {
+            uint64_t export_addr = 0;
+            if (!ascii_iequals(this->application_settings_.dll_export, "DllMain"))
+            {
+                export_addr = find_export_case_insensitive(*this->mod_manager.executable, this->application_settings_.dll_export);
+                if (export_addr == 0)
+                {
+                    throw std::runtime_error("DLL export not found: " + this->application_settings_.dll_export);
+                }
+            }
+            initial_entry_point = build_dll_trampoline(this->memory, *this->mod_manager.executable, this->process.is_wow64_process,
+                                                       export_addr);
+            this->dll_trampoline_base_ = initial_entry_point;
+        }
+        const auto main_thread_id = context.create_thread(this->memory, initial_entry_point, initial_argument,
                                                           this->mod_manager.executable->size_of_stack_reserve, 0, true,
                                                           this->mod_manager.executable->size_of_stack_commit);
 
