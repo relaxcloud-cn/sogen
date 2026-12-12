@@ -73,6 +73,7 @@ namespace sogen
         utils::unordered_insensitive_u16string_map<std::u16string> environment{};
         uint32_t process_id{default_guest_process_id};
         uint32_t thread_id{8};
+        std::string dll_export{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -84,6 +85,7 @@ namespace sogen
             buffer.write_map(this->environment);
             buffer.write(this->process_id);
             buffer.write(this->thread_id);
+            buffer.write(this->dll_export);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -96,6 +98,7 @@ namespace sogen
             buffer.read_map(this->environment);
             buffer.read(this->process_id);
             buffer.read(this->thread_id);
+            buffer.read(this->dll_export);
         }
     };
 
@@ -308,6 +311,11 @@ namespace sogen
 
       public:
         const std::filesystem::path emulation_root{};
+
+        uint64_t get_dll_trampoline_base() const
+        {
+            return this->dll_trampoline_base_;
+        }
         const fake_environment_config fake_env{};
         emulator_callbacks callbacks{};
         logger log{};
@@ -913,6 +921,7 @@ namespace sogen
         std::atomic_bool should_stop{false};
         std::atomic_bool page_protection_check_due_{false};
         bool thread_stacks_committed_in_full_{false};
+        uint64_t dll_trampoline_base_{0};
 
         // The emulator kernel lock: held by all code touching shared kernel state,
         // released while guest code executes (docs/multi-vcpu-design.md, section 7).

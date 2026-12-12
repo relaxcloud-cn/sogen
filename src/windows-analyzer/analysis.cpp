@@ -1,4 +1,5 @@
 #include "std_include.hpp"
+#include <cinttypes>
 
 #include "analysis.hpp"
 #include "analysis_reporter.hpp"
@@ -19,6 +20,224 @@ namespace sogen
     namespace
     {
         constexpr size_t MAX_INSTRUCTION_BYTES = 15;
+
+        constexpr size_t MAX_SINGLE_MEM_DUMP_BYTES = 8 * 1024 * 1024;
+        constexpr uint64_t MAX_TOTAL_MEM_DUMP_BYTES = 32 * 1024 * 1024;
+        constexpr uint32_t MAX_MEM_DUMP_COUNT = 16;
+        constexpr size_t MIN_MEM_DUMP_NONZERO_BYTES = 32;
+
+        std::string ascii_lower_copy(const std::string_view value)
+        {
+            std::string out(value.size(), '\0');
+            for (size_t i = 0; i < value.size(); ++i)
+            {
+                const char ch = value[i];
+                out[i] = (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch + ('a' - 'A')) : ch;
+            }
+            return out;
+        }
+
+        bool is_system_module_path(const std::string_view path)
+        {
+            const auto lower = ascii_lower_copy(path);
+            return lower.find("\\windows\\system32\\") != std::string::npos ||
+                   lower.find("/windows/system32/") != std::string::npos ||
+                   lower.find("\\windows\\syswow64\\") != std::string::npos ||
+                   lower.find("/windows/syswow64/") != std::string::npos ||
+                   lower.find("\\windows\\winsxs\\") != std::string::npos ||
+                   lower.find("/windows/winsxs/") != std::string::npos;
+        }
+
+        bool is_system_module_address(windows_emulator& win_emu, const uint64_t address)
+        {
+            const auto* mod = win_emu.mod_manager.find_by_address(address);
+            if (!mod || mod == win_emu.mod_manager.executable)
+            {
+                return false;
+            }
+            return is_system_module_path(mod->path.string());
+        }
+
+        uint64_t fnv1a_64(const uint8_t* data, const size_t size)
+        {
+            uint64_t hash = 14695981039346656037ULL;
+            for (size_t i = 0; i < size; ++i)
+            {
+                hash ^= static_cast<uint64_t>(data[i]);
+                hash *= 1099511628211ULL;
+            }
+            return hash;
+        }
+
+        uint16_t read_u16_le(const std::vector<uint8_t>& buf, const size_t offset)
+        {
+            return static_cast<uint16_t>(buf[offset]) | (static_cast<uint16_t>(buf[offset + 1]) << 8);
+        }
+
+        uint32_t read_u32_le(const std::vector<uint8_t>& buf, const size_t offset)
+        {
+            return static_cast<uint32_t>(buf[offset]) | (static_cast<uint32_t>(buf[offset + 1]) << 8) |
+                   (static_cast<uint32_t>(buf[offset + 2]) << 16) | (static_cast<uint32_t>(buf[offset + 3]) << 24);
+        }
+
+        bool is_valid_pe_at(const std::vector<uint8_t>& buf, const size_t offset)
+        {
+            if (offset + 0x40 > buf.size() || buf[offset] != 'M' || buf[offset + 1] != 'Z')
+            {
+                return false;
+            }
+            const uint32_t lfanew = read_u32_le(buf, offset + 0x3C);
+            if (lfanew < 0x40 || lfanew > 0x4000 || offset + lfanew + 24 > buf.size())
+            {
+                return false;
+            }
+            const size_t pe = offset + lfanew;
+            if (buf[pe] != 'P' || buf[pe + 1] != 'E' || buf[pe + 2] != 0 || buf[pe + 3] != 0)
+            {
+                return false;
+            }
+            const uint16_t machine = read_u16_le(buf, pe + 4);
+            return machine == 0x014Cu || machine == 0x8664u || machine == 0xAA64u;
+        }
+
+        std::optional<size_t> find_embedded_pe_offset(const std::vector<uint8_t>& buf)
+        {
+            if (is_valid_pe_at(buf, 0))
+            {
+                return 0;
+            }
+            const size_t limit = std::min(buf.size(), size_t{65536});
+            for (size_t off = 16; off + 0x40 <= limit; off += 16)
+            {
+                if (buf[off] == 'M' && buf[off + 1] == 'Z' && is_valid_pe_at(buf, off))
+                {
+                    return off;
+                }
+            }
+            return std::nullopt;
+        }
+
+        std::vector<uint8_t> read_memory_chunked(const memory_manager& memory, const uint64_t address, const size_t requested_len)
+        {
+            const size_t clamped = std::min(requested_len, MAX_SINGLE_MEM_DUMP_BYTES);
+            std::vector<uint8_t> buf(clamped, 0);
+            constexpr size_t chunk = 0x1000;
+            bool any_read = false;
+            for (size_t off = 0; off < clamped; off += chunk)
+            {
+                const size_t len = std::min(chunk, clamped - off);
+                if (memory.try_read_memory(address + off, buf.data() + off, len))
+                {
+                    any_read = true;
+                }
+            }
+            if (!any_read)
+            {
+                buf.clear();
+            }
+            return buf;
+        }
+
+        size_t compute_trimmed_end(const uint8_t* data, const size_t size, size_t& nonzero_count)
+        {
+            nonzero_count = 0;
+            size_t last_nonzero = 0;
+            for (size_t i = 0; i < size; ++i)
+            {
+                if (data[i] != 0)
+                {
+                    ++nonzero_count;
+                    last_nonzero = i + 1;
+                }
+            }
+            if (last_nonzero == 0)
+            {
+                return 0;
+            }
+            const size_t aligned = (last_nonzero + 15u) & ~size_t{15};
+            return std::min(size, aligned);
+        }
+
+        void try_dump_memory_buffer(analysis_context& c, const uint64_t address, const std::vector<uint8_t>& raw,
+                                    const std::string_view reason)
+        {
+            if (c.settings->dump_mem_dir.empty() || raw.empty() || c.memory_dump_count >= MAX_MEM_DUMP_COUNT ||
+                c.memory_dump_bytes >= MAX_TOTAL_MEM_DUMP_BYTES)
+            {
+                return;
+            }
+
+            size_t nonzero_count = 0;
+            const size_t trimmed_end = compute_trimmed_end(raw.data(), raw.size(), nonzero_count);
+            if (nonzero_count < MIN_MEM_DUMP_NONZERO_BYTES || trimmed_end < MIN_MEM_DUMP_NONZERO_BYTES)
+            {
+                return;
+            }
+
+            const auto pe_off = find_embedded_pe_offset(raw);
+            size_t slice_start = 0;
+            size_t slice_len = trimmed_end;
+            std::string kind = "exec";
+            if (pe_off.has_value() && *pe_off < trimmed_end)
+            {
+                slice_start = *pe_off;
+                slice_len = trimmed_end - *pe_off;
+                kind = "pe";
+            }
+
+            const uint8_t* slice_ptr = raw.data() + slice_start;
+            const uint64_t hash = fnv1a_64(slice_ptr, slice_len);
+            if (c.initial_executable_size == slice_len && c.initial_executable_hash == hash)
+            {
+                return;
+            }
+
+            const std::pair<uint64_t, uint64_t> dedup_key{hash, static_cast<uint64_t>(slice_len)};
+            if (!c.dumped_memory_hashes.insert(dedup_key).second)
+            {
+                return;
+            }
+
+            if (c.memory_dump_bytes + slice_len > MAX_TOTAL_MEM_DUMP_BYTES)
+            {
+                return;
+            }
+
+            std::error_code ec{};
+            std::filesystem::create_directories(c.settings->dump_mem_dir, ec);
+            if (ec)
+            {
+                return;
+            }
+
+            const uint32_t seq = ++c.memory_dump_count;
+            const uint64_t effective_addr = address + slice_start;
+            std::array<char, 128> name_buf{};
+            std::snprintf(name_buf.data(), name_buf.size(), "memdump_%02u_%s_%016" PRIx64 ".bin", seq, kind.c_str(), effective_addr);
+            const std::string filename{name_buf.data()};
+            const auto out_path = c.settings->dump_mem_dir / filename;
+
+            std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+            if (!out)
+            {
+                return;
+            }
+            out.write(reinterpret_cast<const char*>(slice_ptr), static_cast<std::streamsize>(slice_len));
+            out.flush();
+            if (!out)
+            {
+                return;
+            }
+
+            c.memory_dump_bytes += slice_len;
+            c.emit_summary<memory_dump_event>([&](auto& event) {
+                event.address = effective_addr;
+                event.size = static_cast<uint64_t>(slice_len);
+                event.kind = kind;
+                event.reason = std::string(reason);
+                event.file = filename;
+            });
+        }
 
         template <typename Return, typename... Args>
         std::function<Return(Args...)> make_callback(analysis_context& c, Return (*callback)(analysis_context&, Args...))
@@ -297,7 +516,7 @@ namespace sogen
             }
         }
 
-        void handle_memory_protect(const analysis_context& c, const uint64_t address, const uint64_t length,
+        void handle_memory_protect(analysis_context& c, const uint64_t address, const uint64_t length,
                                    const memory_permission permission)
         {
             if (!c.settings->skip_generic_activity)
@@ -307,6 +526,24 @@ namespace sogen
                     event.length = length;
                     event.permissions = get_permission_string(permission);
                 });
+            }
+
+            if (!c.settings->dump_mem_dir.empty() && c.win_emu &&
+                (permission & memory_permission::exec) == memory_permission::exec)
+            {
+                if (address == c.win_emu->get_dll_trampoline_base() || is_system_module_address(*c.win_emu, address))
+                {
+                    return;
+                }
+                if (c.win_emu->mod_manager.executable && c.win_emu->mod_manager.executable->contains(address))
+                {
+                    c.executable_modified = true;
+                }
+                if (length > 0)
+                {
+                    const auto bytes = read_memory_chunked(c.win_emu->memory, address, static_cast<size_t>(length));
+                    try_dump_memory_buffer(c, address, bytes, "memory_protect");
+                }
             }
         }
 
@@ -989,6 +1226,130 @@ namespace sogen
         for (auto* reporter : this->reporters)
         {
             reporter->report(event);
+        }
+    }
+
+
+    void capture_initial_executable_hash(analysis_context& c)
+    {
+        if (c.settings->dump_mem_dir.empty() || !c.win_emu || !c.win_emu->mod_manager.executable)
+        {
+            return;
+        }
+        const auto& exe = *c.win_emu->mod_manager.executable;
+        const auto bytes = read_memory_chunked(c.win_emu->memory, exe.image_base, static_cast<size_t>(exe.size_of_image));
+        if (bytes.empty())
+        {
+            return;
+        }
+        size_t nonzero = 0;
+        const size_t trimmed = compute_trimmed_end(bytes.data(), bytes.size(), nonzero);
+        if (trimmed > 0)
+        {
+            c.initial_executable_hash = fnv1a_64(bytes.data(), trimmed);
+            c.initial_executable_size = static_cast<uint64_t>(trimmed);
+        }
+    }
+
+    void dump_executable_memory_sweep(analysis_context& c, const std::string_view reason)
+    {
+        if (c.settings->dump_mem_dir.empty() || !c.win_emu)
+        {
+            return;
+        }
+
+        auto& win_emu = *c.win_emu;
+        const uint64_t trampoline_base = win_emu.get_dll_trampoline_base();
+
+        for (const auto& [res_base, res] : win_emu.memory.get_reserved_regions())
+        {
+            if (c.memory_dump_count >= MAX_MEM_DUMP_COUNT || c.memory_dump_bytes >= MAX_TOTAL_MEM_DUMP_BYTES)
+            {
+                break;
+            }
+            if (res_base == trampoline_base || res.kind == memory_region_kind::section_image ||
+                res.kind == memory_region_kind::host_reserved || res.kind == memory_region_kind::mmio ||
+                res.kind == memory_region_kind::free || res.kind == memory_region_kind::placeholder)
+            {
+                continue;
+            }
+            if (is_system_module_address(win_emu, res_base))
+            {
+                continue;
+            }
+
+            bool has_exec = false;
+            uint64_t max_committed_end = res_base;
+            for (const auto& [comm_addr, comm] : res.committed_regions)
+            {
+                const auto perm = static_cast<memory_permission>(comm.permissions);
+                if ((perm & memory_permission::exec) == memory_permission::exec)
+                {
+                    has_exec = true;
+                }
+                if (comm_addr + comm.length > max_committed_end)
+                {
+                    max_committed_end = comm_addr + comm.length;
+                }
+            }
+            if (!has_exec)
+            {
+                continue;
+            }
+
+            // If a private/section allocation holds a manually-mapped PE (MZ header at res_base with an
+            // executable .text sub-region inside), dump the full committed span so headers + sections stay intact.
+            const auto header_probe = read_memory_chunked(win_emu.memory, res_base, 0x1000);
+            if (!header_probe.empty() && find_embedded_pe_offset(header_probe).has_value() && max_committed_end > res_base)
+            {
+                const auto span = static_cast<size_t>(std::min<uint64_t>(max_committed_end - res_base, MAX_SINGLE_MEM_DUMP_BYTES));
+                const auto full_pe = read_memory_chunked(win_emu.memory, res_base, span);
+                try_dump_memory_buffer(c, res_base, full_pe, reason);
+                continue;
+            }
+
+            for (const auto& [comm_addr, comm] : res.committed_regions)
+            {
+                if (c.memory_dump_count >= MAX_MEM_DUMP_COUNT || c.memory_dump_bytes >= MAX_TOTAL_MEM_DUMP_BYTES)
+                {
+                    break;
+                }
+                if (comm_addr == trampoline_base || is_system_module_address(win_emu, comm_addr))
+                {
+                    continue;
+                }
+                const auto perm = static_cast<memory_permission>(comm.permissions);
+                if ((perm & memory_permission::exec) != memory_permission::exec || comm.length == 0)
+                {
+                    continue;
+                }
+                const auto bytes = read_memory_chunked(win_emu.memory, comm_addr, comm.length);
+                try_dump_memory_buffer(c, comm_addr, bytes, reason);
+            }
+        }
+
+        // Check main executable for in-place unpacking (e.g., UPX / RWX section self-modification or VirtualProtect).
+        if (win_emu.mod_manager.executable && c.memory_dump_count < MAX_MEM_DUMP_COUNT &&
+            c.memory_dump_bytes < MAX_TOTAL_MEM_DUMP_BYTES)
+        {
+            const auto& exe = *win_emu.mod_manager.executable;
+            bool has_rwx_section = c.executable_modified;
+            if (!has_rwx_section)
+            {
+                for (const auto& sec : exe.sections)
+                {
+                    if ((sec.region.permissions & memory_permission::write_exec) == memory_permission::write_exec)
+                    {
+                        has_rwx_section = true;
+                        break;
+                    }
+                }
+            }
+            if (has_rwx_section)
+            {
+                const auto bytes = read_memory_chunked(win_emu.memory, exe.image_base, static_cast<size_t>(exe.size_of_image));
+                try_dump_memory_buffer(c, exe.image_base, bytes, "executable_modified");
+            }
         }
     }
 
