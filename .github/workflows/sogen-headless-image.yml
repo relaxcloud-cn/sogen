@@ -21,15 +21,14 @@ concurrency:
 
 permissions:
   contents: read
-  packages: write
 
 env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ghcr.io/relaxcloud-cn/sogen-headless
+  IMAGE_NAME: ${{ vars.DOCKERHUB_NAMESPACE || 'relaxcloud' }}/sogen-headless
 
 jobs:
   build:
     name: Build (${{ matrix.platform }})
+    if: github.repository == 'relaxcloud-cn/sogen'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -44,6 +43,21 @@ jobs:
             runner: ubuntu-24.04-arm
 
     steps:
+      - name: Verify Docker Hub configuration
+        env:
+          HAS_USERNAME: ${{ secrets.DOCKERHUB_USERNAME != '' }}
+          HAS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_USERNAME}" != "true" ] || [ "${HAS_TOKEN}" != "true" ]; then
+            echo "::error::Missing DOCKERHUB_USERNAME or DOCKERHUB_TOKEN secret."
+            exit 1
+          fi
+          if ! [[ "${IMAGE_NAME}" =~ ^[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,127}$ ]]; then
+            echo "::error::Invalid IMAGE_NAME: ${IMAGE_NAME}"
+            exit 1
+          fi
+
       - name: Checkout repository with submodules
         uses: actions/checkout@v4
         with:
@@ -52,12 +66,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry
+      - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build local image for smoke test
         uses: docker/build-push-action@v6
@@ -90,16 +103,24 @@ jobs:
           context: .
           file: docker/headless.Dockerfile
           platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             SOGEN_BUILD_ID=${{ github.sha }}
           cache-from: type=gha,scope=sogen-headless-${{ matrix.arch }}
 
       - name: Export image digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
         run: |
+          set -euo pipefail
+          if ! [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Unexpected pushed digest: ${DIGEST}"
+            exit 1
+          fi
           mkdir -p /tmp/digests
-          digest="${{ steps.push.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
 
       - name: Upload digest artifact
         uses: actions/upload-artifact@v4
@@ -111,10 +132,26 @@ jobs:
 
   merge:
     name: Publish multi-arch manifest
+    if: github.repository == 'relaxcloud-cn/sogen'
     needs: [build]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
+      - name: Verify Docker Hub configuration
+        env:
+          HAS_USERNAME: ${{ secrets.DOCKERHUB_USERNAME != '' }}
+          HAS_TOKEN: ${{ secrets.DOCKERHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "${HAS_USERNAME}" != "true" ] || [ "${HAS_TOKEN}" != "true" ]; then
+            echo "::error::Missing DOCKERHUB_USERNAME or DOCKERHUB_TOKEN secret."
+            exit 1
+          fi
+          if ! [[ "${IMAGE_NAME}" =~ ^[a-z0-9][a-z0-9._-]{0,63}/[a-z0-9][a-z0-9._-]{0,127}$ ]]; then
+            echo "::error::Invalid IMAGE_NAME: ${IMAGE_NAME}"
+            exit 1
+          fi
+
       - name: Download digest artifacts
         uses: actions/download-artifact@v4
         with:
@@ -122,21 +159,22 @@ jobs:
           pattern: digests-*
           merge-multiple: true
 
-      - name: Log in to GitHub Container Registry
+      - name: Log in to Docker Hub
         uses: docker/login-action@v3
         with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Resolve target tags
-        id: tags
+      - name: Create and push multi-arch manifest list
+        working-directory: /tmp/digests
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           short_sha="$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
           tags=("${IMAGE_NAME}:sha-${short_sha}")
           if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
@@ -146,20 +184,27 @@ jobs:
             tags+=("${IMAGE_NAME}:${GITHUB_REF_NAME}")
           fi
           if [ -n "${INPUT_TAG}" ]; then
+            if ! [[ "${INPUT_TAG}" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+              echo "::error::Invalid input tag: ${INPUT_TAG}"
+              exit 1
+            fi
             tags+=("${IMAGE_NAME}:${INPUT_TAG}")
           fi
-          printf 'args=%s\n' "$(printf ' -t %s' "${tags[@]}")" >> "${GITHUB_OUTPUT}"
-          printf 'list=%s\n' "${tags[*]}" >> "${GITHUB_OUTPUT}"
 
-      - name: Create and push multi-arch manifest list
-        working-directory: /tmp/digests
-        run: |
-          set -euo pipefail
+          tag_args=()
+          for t in "${tags[@]}"; do
+            tag_args+=(-t "${t}")
+          done
+
           sources=()
           for f in *; do
             sources+=("${IMAGE_NAME}@sha256:${f}")
           done
+          if [ "${#sources[@]}" -eq 0 ]; then
+            echo "::error::No digest files found in /tmp/digests"
+            exit 1
+          fi
           echo "Merging digests: ${sources[*]}"
-          echo "Target tags: ${{ steps.tags.outputs.list }}"
-          docker buildx imagetools create ${{ steps.tags.outputs.args }} "${sources[@]}"
-          docker buildx imagetools inspect "${IMAGE_NAME}:sha-$(printf '%s' "${GITHUB_SHA}" | cut -c1-12)"
+          echo "Target tags: ${tags[*]}"
+          docker buildx imagetools create "${tag_args[@]}" "${sources[@]}"
+          docker buildx imagetools inspect "${IMAGE_NAME}:sha-${short_sha}"
